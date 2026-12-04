@@ -90,7 +90,7 @@ docker/.env        # Docker Compose 使用，不参与本机启动
 | `CLAUDE_MAX_BUDGET_USD` | 空 | 可选的单任务 Claude API 费用上限 |
 | `ANTHROPIC_BASE_URL` | 空 | Claude CLI 直接连接的内部模型网关，例如 `http://IP:4000` |
 | `ANTHROPIC_AUTH_TOKEN` | 空 | 内部模型网关的鉴权信息 |
-| `MAX_CONCURRENT_CODEX_WORKERS` | `1` | 最大并发工作进程数 |
+| `MAX_CONCURRENT_CODEX_WORKERS` | `1`（未配置时） | Claude 或 Codex 拟合工作流共享的并发上限，示例配置为 `2`。超过上限的目标进入队列。 |
 | `LOCAL_GALFIT_STAGE_ROOT` | `code/agent/test_data` | 平台请求转换成本地任务时的暂存目录；生产环境必须使用独立目录，不要与人工测试数据混用 |
 | `STAGE_CLEANUP_ENABLED` | `true` | 是否启用暂存目录定期清理 |
 | `STAGE_RETENTION_DAYS` | `30` | 暂存星系目录的保留天数；运行中任务始终受到保护 |
