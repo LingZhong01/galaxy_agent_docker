@@ -18,7 +18,7 @@ import shutil
 import shlex
 import sqlite3
 import zipfile
-from contextlib import asynccontextmanager, suppress
+from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from datetime import datetime, timedelta, timezone
 from pathlib import Path, PurePosixPath
 from typing import Any, AsyncIterator, Literal
@@ -150,7 +150,10 @@ class Settings:
         1,
         int(os.getenv("COMMUNICATION_STREAM_DRAIN_TIMEOUT_SEC", "10")),
     )
-    max_concurrent_workers = max(1, int(os.getenv("MAX_CONCURRENT_CODEX_WORKERS", "1")))
+    max_fits_per_user = max(0, int(os.getenv("MAX_CONCURRENT_FITS_PER_USER", "0")))
+    max_concurrent_workers = max(0, int(os.getenv("MAX_CONCURRENT_CODEX_WORKERS", "1")))
+    if not max_fits_per_user and not max_concurrent_workers:
+        raise ValueError("Configure a fitting worker limit per user or for the whole service")
     # This is server configuration, not a client-provided command.  It starts
     # the MCP in stdio mode and lets its own .env load GALFIT_BIN.
     # modified by zl: inject a task-scoped event URL into the stdio MCP process.
@@ -175,7 +178,10 @@ REQUESTS: dict[str, dict[str, Any]] = {}
 FIT_EVENTS: list[dict[str, Any]] = []
 CONDITION = asyncio.Condition()
 RUNNING_PROCESSES: dict[str, asyncio.subprocess.Process] = {}
-WORKER_SEMAPHORE = asyncio.Semaphore(SETTINGS.max_concurrent_workers)
+WORKER_SEMAPHORE = (
+    asyncio.Semaphore(SETTINGS.max_concurrent_workers) if SETTINGS.max_concurrent_workers else None
+)
+USER_WORKER_SEMAPHORES: dict[str, asyncio.Semaphore] = {}
 GALAXY_LOCKS: dict[str, asyncio.Lock] = {}
 
 
@@ -2322,10 +2328,26 @@ async def _finish_workflow_streams(
         return [], []
 
 
+@asynccontextmanager
+async def _workflow_slot(request: dict[str, Any]) -> AsyncIterator[None]:
+    async with AsyncExitStack() as slots:
+        if SETTINGS.max_fits_per_user:
+            # Platform requests carry the owner from the server-side account.
+            # Direct API jobs without an owner share their own queue.
+            owner = (request.get("local_platform") or {}).get("owner") or ""
+            semaphore = USER_WORKER_SEMAPHORES.get(owner)
+            if semaphore is None:
+                semaphore = USER_WORKER_SEMAPHORES[owner] = asyncio.Semaphore(SETTINGS.max_fits_per_user)
+            await slots.enter_async_context(semaphore)
+        if WORKER_SEMAPHORE is not None:
+            await slots.enter_async_context(WORKER_SEMAPHORE)
+        yield
+
+
 async def _run_workflow(task_id: str, request: dict[str, Any]) -> None:
     galaxy_dir = request["galaxy_dir"]
     lock = GALAXY_LOCKS.setdefault(galaxy_dir, asyncio.Lock())
-    async with WORKER_SEMAPHORE, lock:
+    async with lock, _workflow_slot(request):
         async def fail_before_start(message: str) -> None:
             result = {
                 "error": message,
@@ -2578,6 +2600,10 @@ async def health() -> dict[str, Any]:
         "agent_bin": SETTINGS.claude_bin if SETTINGS.agent_backend == "claude" else SETTINGS.codex_bin,
         "database": str(SETTINGS.database_file),
         "mcp_transport": "stdio",
+        "fitting_concurrency": {
+            "per_user": SETTINGS.max_fits_per_user or None,
+            "global": SETTINGS.max_concurrent_workers or None,
+        },
         "mcp_root": str(SETTINGS.mcp_root),
         "log_file": str(SETTINGS.log_file),
         "stage_root": str(SETTINGS.local_stage_root),

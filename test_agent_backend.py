@@ -496,5 +496,40 @@ class AgentBackendTests(unittest.TestCase):
         self.assertEqual(asyncio.run(run()), ([], []))
 
 
+class WorkflowConcurrencyTests(unittest.IsolatedAsyncioTestCase):
+    async def test_each_account_has_two_slots(self) -> None:
+        names = ("alice-1", "alice-2", "alice-3", "bob-1", "bob-2", "bob-3")
+        started = {name: asyncio.Event() for name in names}
+        release = {name: asyncio.Event() for name in names}
+
+        async def run(name: str) -> None:
+            request = {"local_platform": {"owner": name.split("-")[0]}}
+            async with main._workflow_slot(request):
+                started[name].set()
+                await release[name].wait()
+
+        async def assert_started(*jobs: str) -> None:
+            await asyncio.wait_for(asyncio.gather(*(started[name].wait() for name in jobs)), timeout=1)
+
+        with (
+            patch.object(main.SETTINGS, "max_fits_per_user", 2),
+            patch.object(main, "WORKER_SEMAPHORE", None),
+            patch.object(main, "USER_WORKER_SEMAPHORES", {}),
+        ):
+            tasks = [asyncio.create_task(run(name)) for name in names]
+            try:
+                await assert_started("alice-1", "alice-2", "bob-1", "bob-2")
+                self.assertFalse(started["alice-3"].is_set())
+                self.assertFalse(started["bob-3"].is_set())
+
+                release["alice-1"].set()
+                await assert_started("alice-3")
+                self.assertFalse(started["bob-3"].is_set())
+            finally:
+                for event in release.values():
+                    event.set()
+                await asyncio.gather(*tasks)
+
+
 if __name__ == "__main__":
     unittest.main()
