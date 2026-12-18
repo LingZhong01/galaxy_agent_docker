@@ -70,7 +70,7 @@ COPY --from=mcp_source .claude /opt/app/galaxy_morphology_mcp/.claude
 COPY --from=mcp_source .codex /opt/app/galaxy_morphology_mcp/.codex
 COPY --from=mcp_source .agents /opt/app/galaxy_morphology_mcp/.agents
 
-COPY --from=communication_source main.py direct_fit_runner.py requirements.txt README.md \
+COPY --from=communication_source main.py direct_fit_runner.py model_bridge.py google_service_account.py requirements.txt README.md \
   /opt/app/communication_service/
 
 COPY --from=galfits_source src /opt/galfits/GalfitS/src

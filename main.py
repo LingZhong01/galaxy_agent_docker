@@ -9,6 +9,7 @@ server for galaxy-morphology-mcp.
 from __future__ import annotations
 
 import asyncio
+import ast
 import io
 import json
 import logging
@@ -28,7 +29,7 @@ from urllib.request import Request as UrlRequest, urlopen
 from uuid import uuid4
 
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field, model_validator
 from cryptography.fernet import Fernet, InvalidToken
 from google_service_account import (
@@ -36,6 +37,10 @@ from google_service_account import (
     vertex_model_name,
     vertex_openai_base_url,
 )
+from model_bridge import UpstreamError, chat_endpoint, chat_payload, create_message, message_events
+
+
+MODEL_BRIDGE_SESSIONS: dict[str, dict[str, str]] = {}
 
 
 def load_local_env() -> None:
@@ -1014,7 +1019,7 @@ def _rewrite_staged_feedme_paths(feedme: Path, raw_dir: Path | str, local_data_d
     return {"rewritten_paths": rewritten, "copied_raw_files": sorted(set(copied_raw_files))}
 
 
-_LYRIC_DATA_LINE_RE = re.compile(r"^(\s*I[a-z]([1346])\)\s*)\[(.+?)([^/\],]+?\.(?:fits?|fit))\s*,\s*([^\]]+)\](.*)$", re.IGNORECASE)
+_LYRIC_DATA_LINE_RE = re.compile(r"^(\s*I[a-z]+([1346])\)\s*)\[([^,\]]*),([^\]]+)\](.*)$", re.IGNORECASE)
 
 
 def _rewrite_staged_lyric_paths(lyric: Path, raw_dir: Path | str, local_data_dir: Path, *, backend: str) -> dict[str, Any]:
@@ -1022,7 +1027,7 @@ def _rewrite_staged_lyric_paths(lyric: Path, raw_dir: Path | str, local_data_dir
     local_data_dir.mkdir(parents=True, exist_ok=True)
     copied_raw_files: list[str] = []
     rewritten: dict[str, str] = {}
-    lines = lyric.read_text(encoding="utf-8", errors="replace").splitlines(keepends=True)
+    lines = lyric.read_text(encoding="utf-8-sig").splitlines(keepends=True)
     new_lines: list[str] = []
 
     for line in lines:
@@ -1030,7 +1035,14 @@ def _rewrite_staged_lyric_paths(lyric: Path, raw_dir: Path | str, local_data_dir
         if not match:
             new_lines.append(line)
             continue
-        prefix, number, _old_prefix, basename, suffix, tail = match.groups()
+        prefix, number, raw_path, suffix, tail = match.groups()
+        value = raw_path.strip().strip("\"'")
+        if value.casefold() in _SKIP_PATH_VALUES:
+            if number not in {"3", "6"}:
+                raise HTTPException(status_code=422, detail="GalfitS image and PSF paths must be provided")
+            new_lines.append(f"{prefix}[,{suffix}]{tail}\n")
+            continue
+        basename = PurePosixPath(value.replace("\\", "/")).name
         local_file = _copy_raw_data_file(
             raw_dir,
             local_data_dir,
@@ -1039,12 +1051,40 @@ def _rewrite_staged_lyric_paths(lyric: Path, raw_dir: Path | str, local_data_dir
             backend=backend,
         )
         copied_raw_files.append(str(local_file))
-        new_value = f"./fits_files/{basename}"
+        new_value = str(local_file.resolve())
         new_lines.append(f"{prefix}[{new_value},{suffix}]{tail}\n")
         rewritten[prefix.strip().rstrip(")")] = new_value
 
     _atomic_write_text(lyric, "".join(new_lines))
     return {"rewritten_paths": rewritten, "copied_raw_files": sorted(set(copied_raw_files))}
+
+
+def _normalize_fixed_image_lyric_parameters(lyric: Path) -> list[str]:
+    """Match lmfit's effective bound clipping for fixed sigma and logU seeds."""
+    lines = lyric.read_text(encoding="utf-8").splitlines(keepends=True)
+    adjusted: list[str] = []
+    for index, line in enumerate(lines):
+        value, comment_marker, comment = line.rstrip("\n").partition("#")
+        match = re.fullmatch(r"\s*(P[A-Za-z]+(?:13|16)\))\s*(.+?)\s*", value)
+        if not match:
+            continue
+        try:
+            parameters = ast.literal_eval(match[2])
+        except (ValueError, SyntaxError):
+            continue
+        if (
+            not isinstance(parameters, (tuple, list)) or len(parameters) != 5
+            or not all(isinstance(item, (int, float)) for item in parameters)
+        ):
+            continue
+        initial, lower, upper, step, vary = parameters
+        if vary == 0 and lower < upper and not lower <= initial <= upper:
+            clipped = min(max(initial, lower), upper)
+            lines[index] = f"{match[1]} {[clipped, lower, upper, step, vary]} {comment_marker}{comment}\n"
+            adjusted.append(match[1])
+    if adjusted:
+        _atomic_write_text(lyric, "".join(lines))
+    return adjusted
 
 
 def _find_feedme(input_files: list[Path], input_dir: Path) -> Path:
@@ -1192,6 +1232,7 @@ def _stage_local_fit_request(body: LocalFitRequestIn) -> dict[str, Any]:
     fit_type = _normalize_fit_type(body)
     effective_max_rounds = 1 if fit_type == "human" else body.fit_max_round
     metadata = body.current_metadata
+    fitting_mode = body.fitting_mode or str(metadata.get("fitting_mode") or "Image Fitting")
     input_dir_value = str(metadata.get("input_dir", ""))
     output_dir_value = str(metadata.get("output_dir", ""))
     backend = _select_file_backend(input_dir_value)
@@ -1266,6 +1307,14 @@ def _stage_local_fit_request(body: LocalFitRequestIn) -> dict[str, Any]:
         original_lyric = _find_lyric(staged_input_files, stage_work_dir)
         stage_lyric = stage_work_dir / original_lyric.name
         rewrite_info = _rewrite_staged_lyric_paths(stage_lyric, raw_dir, local_data_dir, backend=backend)
+        if fit_type == "ai" and fitting_mode == "Image Fitting":
+            from direct_fit_runner import _validate_image_fit_config
+
+            try:
+                _validate_image_fit_config(str(stage_lyric))
+            except ValueError as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
+            rewrite_info["normalized_fixed_parameters"] = _normalize_fixed_image_lyric_parameters(stage_lyric)
         copied_raw_files.extend(rewrite_info["copied_raw_files"])
         extra_args = _localize_multiband_file_args(body.args, staged_input_files)
         workplace = (
@@ -1284,7 +1333,7 @@ def _stage_local_fit_request(body: LocalFitRequestIn) -> dict[str, Any]:
             "lyric_file": str(stage_lyric),
             "galaxy_dir": str(stage_work_dir),
             "extra_args": extra_args,
-            "fitting_mode": body.fitting_mode or str(metadata.get("fitting_mode") or "Image Fitting"),
+            "fitting_mode": fitting_mode,
             "workplace": workplace,
             "feedme_paths": {},
             "config_rewrite": rewrite_info,
@@ -1381,10 +1430,10 @@ async def _ensure_platform_node_for_round(task_id: str, request: dict[str, Any],
 def _round_artifact_upload_name(data_type: str, name: str) -> str | None:
     normalized_type = data_type.strip().lower()
     normalized_name = name.lower()
-    # FITS data remain in the immutable per-galaxy source/raw area (or in the
-    # disposable communication staging workspace). Never duplicate them into
-    # a persistent result-node input/output directory.
-    if Path(normalized_name).suffix in {".fit", ".fits", ".fts", ".fz"} or re.fullmatch(r"galfit\.\d+", normalized_name):
+    # Keep multiband fit products, but leave raw FITS in source storage.
+    if Path(normalized_name).suffix in {".fit", ".fits", ".fts", ".fz"}:
+        return name if normalized_type == "multi_band" and normalized_name.endswith("_result.fits") else None
+    if re.fullmatch(r"galfit\.\d+", normalized_name):
         return None
     if normalized_type == "single_band":
         if normalized_name == "galfit_comparison.png":
@@ -1447,7 +1496,11 @@ def _copy_round_artifacts_to_platform(task_id: str, request: dict[str, Any], eve
         is_input_config = suffix in {".feedme", ".lyric", ".con", ".cons", ".prior", ".constrain"} or resolved.name.upper() == "GALFIT.CON"
         target_dir = platform_input_dir if is_input_config else platform_output_dir
         target = _platform_target(target_dir, upload_name, backend)
-        if round_index == 1 and is_input_config:
+        generated_multiband_config = (
+            data_type == "multi_band" and request.get("fit_type") == "ai"
+            and suffix in {".lyric", ".constrain"} and resolved.name != Path(request["lyric_file"]).name
+        )
+        if round_index == 1 and is_input_config and not generated_multiband_config:
             failed.append(
                 {
                     "source": str(resolved),
@@ -1659,13 +1712,24 @@ def _best_round_selection(task_id: str, request: dict[str, Any]) -> dict[str, An
     local = request.get("local_platform") or {}
     stage_dir = Path(str(request.get("galaxy_dir") or ""))
     manifest_path = stage_dir / ".best_round.json"
-    if not manifest_path.is_file():
-        return {}
-    try:
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    except (OSError, ValueError, TypeError):
-        return {}
-    round_label = str(manifest.get("round_label") or "").strip()
+    round_label = ""
+    if manifest_path.is_file():
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            round_label = str(manifest.get("round_label") or "").strip() if isinstance(manifest, dict) else ""
+        except (OSError, ValueError):
+            pass
+    if not round_label and request.get("data_type") == "multi_band":
+        for report in sorted(stage_dir.glob("analysis_report_*.md")):
+            try:
+                text = report.read_text(encoding="utf-8")
+                footer = re.search(r"```json\s*(\{[^{}]*\})\s*```\s*$", text)
+                manifest = json.loads(footer[1]) if footer else {}
+            except (OSError, ValueError):
+                continue
+            round_label = str(manifest.get("best_turn") or "").strip()
+            if round_label:
+                break
     if not round_label:
         return {}
     with _connect() as conn:
@@ -1721,7 +1785,7 @@ async def _callback_local_platform_workflow_finished(task_id: str, request: dict
     payload = {
         "task_id": task_id,
         "event": "workflow_finished",
-        "status": "success" if result.get("exit_code") == 0 else "failed",
+        "status": "success" if result.get("exit_code") == 0 and result.get("business_state") != "failed" else "failed",
         "business_state": result.get("business_state"),
         "owner": local["owner"],
         "project_name": local["project_name"],
@@ -1738,8 +1802,8 @@ async def _callback_local_platform_workflow_finished(task_id: str, request: dict
         "final_artifacts": final_copy["final_artifacts"],
         "failed_final_artifacts": final_copy["failed_final_artifacts"],
         "message": (
-            (result.get("final_messages") or [None])[-1]
-            or result.get("error")
+            result.get("error")
+            or (result.get("final_messages") or [None])[-1]
             or ("Fitting failed" if result.get("business_state") == "failed" else "")
         ),
     }
@@ -1762,8 +1826,8 @@ Never fall back to Bash, direct Python imports, or direct GALFIT/GalfitS executi
 
 
 # modified by zl: use Claude's readiness tool only for Claude; Codex connects project MCP servers itself.
-def _mcp_readiness_requirement() -> str:
-    if SETTINGS.agent_backend == "claude":
+def _mcp_readiness_requirement(backend: str) -> str:
+    if backend == "claude":
         return CLAUDE_MCP_READINESS_REQUIREMENT
     return """galaxy_morphology_mcp is configured as a Codex MCP server for this task.
 Call its MCP tools directly; no separate MCP readiness tool is required.
@@ -1771,7 +1835,7 @@ Never fall back to Bash, direct Python imports, or direct GALFIT/GalfitS executi
 
 
 def _build_ai_prompt(task_id: str, request: dict[str, Any]) -> str:
-    readiness_requirement = _mcp_readiness_requirement()
+    readiness_requirement = _mcp_readiness_requirement(_agent_backend(request))
     round_policy = (
         "Agent-controlled (no platform-imposed round limit; stop when the scientific result is sufficient)"
         if int(request.get("max_rounds") or 0) == 0
@@ -1779,6 +1843,12 @@ def _build_ai_prompt(task_id: str, request: dict[str, Any]) -> str:
     )
     if request.get("data_type") == "multi_band":
         fitting_mode = request.get("fitting_mode") or "Image Fitting"
+        initial_summary = Path(request["galaxy_dir"]) / "initial_parameters.gssummary"
+        prior_result = (
+            f"Selected prior-result summary for reference: {initial_summary}. "
+            "Use it to inform opening candidate parameters, not as a --readsummary argument."
+            if initial_summary.is_file() else ""
+        )
         return f"""You are the execution agent for a multi-band galaxy decomposition task.
 
 {readiness_requirement}
@@ -1794,12 +1864,13 @@ Extra GalfitS args: {json.dumps(request.get('extra_args') or [])}
 Maximum fitting rounds: {round_policy}
 Task-specific fit-event delivery is configured by the service environment.
 Scientific/user instructions: {request['instructions'] or 'None.'}
+{prior_result}
 
 Requirements:
 1. Use only the galaxy-morphology MCP tools for GalfitS execution. Never run GalfitS through a shell.
-2. For image fitting, call run_galfits_image_fitting. For image-sed fitting, call run_galfits_image_sed_fitting. For sed fitting, call run_galfits_sed_fitting only if the required image fitting workplace is available.
-3. Every fitting tool call must use an absolute config_file and the listed extra_args. Do not pass callback or communication parameters to MCP tools.
-4. Follow workflow_galfits.md for analysis, model updates, round limits, and the final report.
+2. For Image Fitting, follow the image-only beam workflow. Inspect the rendered original images, initialize the beam with the supplied .lyric, then call the opening survey with the clearest or user-prioritized band before fitting. Use the .lyric as a reference for the first candidate. Pass the scientific/user instructions as survey directives for opening and subsequent rounds.
+3. Run each candidate with run_galfits_image_fitting and the generated absolute .lyric path. Use the listed extra_args and workflow-generated constraints. Never start SED or joint fitting in an Image Fitting task.
+4. After each successful fit, survey the residuals and compare the per-band statistics, even if the fit budget is exhausted. Respect the platform maximum as a hard cap including any repair or arbitration fits. For a fixed budget set beam_init n_max accordingly. Write the workflow's analysis_report_*.md with the chosen best_turn and explain the residual evidence, physical checks, and reason for stopping.
 5. If a decision requires unavailable information or human intervention, stop and explain that clearly in the final response.
 6. In the final response, state status, final lyric/config, best output directory, report path, and selected components.
 """
@@ -1971,6 +2042,7 @@ def _codex_mcp_env(task_id: str, request: dict[str, Any]) -> dict[str, str]:
         "VERTEX_API_ROOT": model_values.get("VERTEX_API_ROOT", ""),
         "ANALYSIS_MODE": os.getenv("ANALYSIS_MODE", ""),
         "MCP_ALLOWED_HOSTS": os.getenv("MCP_ALLOWED_HOSTS", ""),
+        **_multiband_image_mcp_env(request),
     }
     if request.get("bizInfo") is not None:
         values["BIZ_INFO_JSON"] = json.dumps(request["bizInfo"], ensure_ascii=False)
@@ -2006,7 +2078,7 @@ def _codex_command(task_id: str, request: dict[str, Any]) -> list[str]:
         # Python runtime. Codex can return ENOENT for a shell-based launcher
         # inside workspace-write even when /bin/bash exists in the container.
         "mcp_servers.galaxy_morphology_mcp.command="
-        + json.dumps(SETTINGS.direct_fit_python),
+        + json.dumps(SETTINGS.direct_galfits_python if request.get("data_type") == "multi_band" else SETTINGS.direct_fit_python),
         "-c",
         "mcp_servers.galaxy_morphology_mcp.args="
         + json.dumps(["-m", "mcp_server", "--transport", "stdio"]),
@@ -2034,6 +2106,14 @@ def _codex_command(task_id: str, request: dict[str, Any]) -> list[str]:
         'mcp_servers.galaxy_morphology_mcp.tools.galfits_analyze_by_vlm.approval_mode="approve"',
         "-c",
         'mcp_servers.galaxy_morphology_mcp.tools.analyze_multiband_components.approval_mode="approve"',
+        "-c",
+        'mcp_servers.galaxy_morphology_mcp.tools.beam_init.approval_mode="approve"',
+        "-c",
+        'mcp_servers.galaxy_morphology_mcp.tools.survey_round.approval_mode="approve"',
+        "-c",
+        'mcp_servers.galaxy_morphology_mcp.tools.apply_candidate.approval_mode="approve"',
+        "-c",
+        'mcp_servers.galaxy_morphology_mcp.tools.beam_record_fit.approval_mode="approve"',
         "-c",
         'mcp_servers.galaxy_morphology_mcp.tools.component_analysis.approval_mode="approve"',
         "-c",
@@ -2071,23 +2151,35 @@ Codex compatibility instructions for this MCP project:
     return command
 
 
-def _claude_mcp_config(task_id: str) -> dict[str, Any]:
-    return {
-        "mcpServers": {
-            "galaxy_morphology_mcp": {
-                "type": "stdio",
-                # modified by zl: keep Claude and Codex on the same
-                # container-safe absolute stdio launcher path.
-                "command": "/bin/bash",
-                "args": ["-lc", _mcp_command(task_id)],
-            }
+def _multiband_image_mcp_env(request: dict[str, Any]) -> dict[str, str]:
+    if request.get("data_type") == "multi_band" and request.get("fitting_mode") == "Image Fitting":
+        return {"PLATFORM_GALFITS_IMAGE_ROUNDS": str(request.get("max_rounds") or 0)}
+    return {}
+
+
+def _claude_mcp_config(task_id: str, request: dict[str, Any]) -> dict[str, Any]:
+    if request.get("data_type") == "multi_band":
+        server = {
+            "type": "stdio",
+            "command": SETTINGS.direct_galfits_python,
+            "args": ["-m", "mcp_server", "--transport", "stdio"],
+            "env": {
+                "PYTHONPATH": str(SETTINGS.mcp_root / "src"),
+                "FIT_ROUND_EVENT_URL": _callback_url(task_id),
+                **_multiband_image_mcp_env(request),
+            },
         }
-    }
+    else:
+        server = {"type": "stdio", "command": "/bin/bash", "args": ["-lc", _mcp_command(task_id)]}
+    return {"mcpServers": {"galaxy_morphology_mcp": server}}
 
 
 def _claude_command(task_id: str, request: dict[str, Any]) -> list[str]:
     # Claude runs from the MCP project root so it automatically discovers
     # CLAUDE.md plus project-local .claude/agents and .claude/skills.
+    fit_profile = _request_model_settings(request).get("fit_agent") or {}
+    # User settings can overwrite the per-task endpoint and bearer token.
+    setting_sources = "project,local" if fit_profile else "user,project,local"
     command = [
         SETTINGS.claude_bin,
         "--print",
@@ -2097,51 +2189,75 @@ def _claude_command(task_id: str, request: dict[str, Any]) -> list[str]:
         "--permission-mode",
         "dontAsk",
         "--setting-sources",
-        "user,project,local",
+        setting_sources,
         "--add-dir",
         request["galaxy_dir"],
         "--mcp-config",
-        json.dumps(_claude_mcp_config(task_id), ensure_ascii=False),
+        json.dumps(_claude_mcp_config(task_id, request), ensure_ascii=False),
         "--strict-mcp-config",
         "--allowedTools",
         "WaitForMcpServers,Read,Write,Edit,Glob,Grep,Bash,mcp__galaxy_morphology_mcp__*",
         "--no-session-persistence",
     ]
-    fit_profile = _request_model_settings(request).get("fit_agent") or {}
     selected_model = str(fit_profile.get("model_name") or SETTINGS.claude_model).strip()
     if selected_model:
         command.extend(["--model", selected_model])
     if SETTINGS.claude_max_budget_usd:
         command.extend(["--max-budget-usd", SETTINGS.claude_max_budget_usd])
-    command.append(_build_prompt(task_id, request))
+    prompt = _build_prompt(task_id, request)
+    if selected_model.lower() in {"glm-5.3", "zhipu/glm-5.3"}:
+        image_rules = [
+            f"Read(//**/*.{extension})"
+            for extension in ("[pP][nN][gG]", "[jJ][pP][gG]", "[jJ][pP][eE][gG]", "[wW][eE][bB][pP]", "[gG][iI][fF]")
+        ]
+        command.extend(["--disallowedTools", ",".join(image_rules)])
+        prompt += """
+The orchestration model can receive text only. Keep the visual analysis steps in the workflow.
+When a workflow asks you to inspect a rendered image, use its path with the MCP visual tools.
+Pass the rendered original path to survey_round as opening_image and use its returned analysis
+to select the first candidate. When the workflow calls for view_original_image, use the MCP
+tool's textual classification. After fitting, use the MCP residual survey and returned statistics.
+Do not open images with Read, embed them in messages, or substitute guesses for visual evidence.
+If the visual tool fails, report the error instead of skipping the analysis.
+"""
+    # Claude's tool-list options consume subsequent arguments until a flag or
+    # the end-of-options marker. Keep the prompt outside that list.
+    command.extend(["--", prompt])
     return command
 
 
 def _agent_command(task_id: str, request: dict[str, Any]) -> list[str]:
-    if SETTINGS.agent_backend == "codex":
+    backend = _agent_backend(request)
+    if backend == "codex":
         return _codex_command(task_id, request)
-    if SETTINGS.agent_backend == "claude":
+    if backend == "claude":
         return _claude_command(task_id, request)
     raise ValueError(f"Unsupported AGENT_BACKEND: {SETTINGS.agent_backend!r}; expected 'codex' or 'claude'")
 
 
 def _agent_cwd(request: dict[str, Any]) -> str:
-    if SETTINGS.agent_backend == "claude" or (
-        SETTINGS.agent_backend == "codex" and SETTINGS.codex_load_claude_project
+    backend = _agent_backend(request)
+    if backend == "claude" or (
+        backend == "codex" and SETTINGS.codex_load_claude_project
     ):
         return str(SETTINGS.mcp_root)
     return request["galaxy_dir"]
 
 
 # modified by zl: pass opaque per-task bizInfo to Agent/MCP subprocesses.
-def _workflow_env(request: dict[str, Any]) -> dict[str, str]:
+def _workflow_env(request: dict[str, Any], bridge_token: str | None = None) -> dict[str, str]:
     env = os.environ.copy()
     profiles = _request_model_settings(request)
     fit_profile = profiles.get("fit_agent") or {}
     mcp_profile = profiles.get("mcp_analysis") or {}
-    if fit_profile.get("base_url"):
+    if bridge_token:
+        env["ANTHROPIC_BASE_URL"] = f"http://127.0.0.1:{os.getenv('COMMUNICATION_PORT', '8010')}/model-bridge"
+        env["ANTHROPIC_AUTH_TOKEN"] = bridge_token
+        env.pop("ANTHROPIC_API_KEY", None)
+        env["ENABLE_TOOL_SEARCH"] = "false"
+    elif fit_profile.get("base_url"):
         env["ANTHROPIC_BASE_URL"] = str(fit_profile["base_url"])
-    if fit_profile.get("api_key"):
+    if not bridge_token and fit_profile.get("api_key"):
         env["ANTHROPIC_AUTH_TOKEN"] = str(fit_profile["api_key"])
         env["ANTHROPIC_API_KEY"] = str(fit_profile["api_key"])
     for key, value in _mcp_model_env(mcp_profile).items():
@@ -2193,8 +2309,13 @@ def _direct_fit_command(task_id: str, request: dict[str, Any]) -> list[str]:
     return command
 
 
+def _agent_backend(request: dict[str, Any]) -> str:
+    profile = _request_model_settings(request).get("fit_agent") or {}
+    return "claude" if profile.get("api_format") == "openai" else SETTINGS.agent_backend
+
+
 def _workflow_executor(request: dict[str, Any]) -> str:
-    return "direct" if request.get("fit_type") == "human" else SETTINGS.agent_backend
+    return "direct" if request.get("fit_type") == "human" else _agent_backend(request)
 
 
 # modified by zl: an agent request that finishes without any fitting round is a business failure.
@@ -2203,7 +2324,7 @@ def _workflow_business_state(
     fit_round_count: int,
     requested_rounds: int,
 ) -> str:
-    if return_code != 0 or (requested_rounds > 0 and fit_round_count < 1):
+    if return_code != 0 or fit_round_count < 1:
         return "failed"
     if requested_rounds and fit_round_count >= requested_rounds:
         return "completed"
@@ -2269,6 +2390,24 @@ async def _record_claude_stream(task_id: str, stream: asyncio.StreamReader, stre
             event_type = f"claude.{stream_name}"
         _append_event(task_id, event_type, payload)
     return last_messages
+
+
+def _claude_api_failure(messages: list[str]) -> str | None:
+    if not messages:
+        return None
+    message = messages[-1].strip()
+    match = re.match(r"^API Error:\s*Request rejected\s*\((\d{3})\)", message, re.IGNORECASE)
+    if not match:
+        return None
+    status = match[1]
+    if status != "429":
+        return f"拟合模型 API 拒绝了请求（HTTP {status}）。"
+    provider_code = re.search(r"\[([0-9]{4})\]", message)
+    reset = re.search(r"将在\s*(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})\s*重置", message)
+    reason = "已达到每周或每月使用上限" if provider_code and provider_code[1] == "1310" else "请求被限流或额度已用尽"
+    code = f" / {provider_code[1]}" if provider_code else ""
+    reset_text = f"。服务商提示额度将在 {reset[1]} 重置" if reset else ""
+    return f"拟合模型 API {reason}（HTTP 429{code}）{reset_text}。"
 
 
 async def _record_direct_fit_stream(
@@ -2375,6 +2514,9 @@ async def _run_workflow(task_id: str, request: dict[str, Any]) -> None:
             return
         try:
             command = _workflow_command(task_id, request)
+            fit_profile = _request_model_settings(request).get("fit_agent") or {}
+            bridge_token = uuid4().hex if fit_profile.get("api_format") == "openai" and request.get("fit_type") != "human" else None
+            workflow_env = _workflow_env(request, bridge_token)
         except ValueError as exc:
             await fail_before_start(str(exc))
             return
@@ -2386,12 +2528,14 @@ async def _run_workflow(task_id: str, request: dict[str, Any]) -> None:
             "workflow.starting",
             {
                 "executor": executor,
-                "agent_backend": SETTINGS.agent_backend if executor != "direct" else None,
+                "agent_backend": executor if executor != "direct" else None,
                 "command": command[:-1] if executor != "direct" else command,
                 "cwd": workflow_cwd,
                 "galaxy_dir": galaxy_dir,
             },
         )
+        if bridge_token:
+            MODEL_BRIDGE_SESSIONS[bridge_token] = fit_profile
         try:
             process = await asyncio.create_subprocess_exec(
                 *command,
@@ -2399,11 +2543,17 @@ async def _run_workflow(task_id: str, request: dict[str, Any]) -> None:
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
                 limit=SETTINGS.agent_stream_limit_bytes,
-                env=_workflow_env(request),
+                env=workflow_env,
             )
         except OSError as exc:
+            if bridge_token:
+                MODEL_BRIDGE_SESSIONS.pop(bridge_token, None)
             await fail_before_start(str(exc))
             return
+        except BaseException:
+            if bridge_token:
+                MODEL_BRIDGE_SESSIONS.pop(bridge_token, None)
+            raise
         RUNNING_PROCESSES[task_id] = process
         _set_task(task_id, "running", pid=process.pid)
         _append_event(task_id, "workflow.started", {"pid": process.pid})
@@ -2467,7 +2617,7 @@ async def _run_workflow(task_id: str, request: dict[str, Any]) -> None:
                 fit_round_count,
                 requested_rounds,
             )
-            missing_fit_round = requested_rounds > 0 and fit_round_count < 1
+            missing_fit_round = fit_round_count < 1
             result = {
                 "exit_code": process.returncode,
                 "final_messages": messages,
@@ -2476,15 +2626,22 @@ async def _run_workflow(task_id: str, request: dict[str, Any]) -> None:
                 "business_state": business_state,
             }
             if missing_fit_round:
-                result["error"] = (
+                provider_error = _claude_api_failure(messages) if executor == "claude" else None
+                result["error"] = provider_error or (
                     f"{executor.capitalize()} completed without a successful "
                     "fit_round_finished event"
                 )
-            state = "failed" if business_state == "failed" else "succeeded"
+            latest_task = _task_row(task_id)
+            completed_request = latest_task["request"] if latest_task else request
+            if business_state != "failed" and executor != "direct" and _multiband_image_mcp_env(request):
+                reports = Path(request["galaxy_dir"]).glob("analysis_report_*.md")
+                if not any(path.is_file() for path in reports) or not _best_round_selection(task_id, completed_request).get("selected_node_id"):
+                    result["business_state"] = "failed"
+                    result["error"] = "多波段 Agent 未提交与已保存轮次对应的分析报告。已完成的拟合结果仍可查看。"
+            state = "failed" if result["business_state"] == "failed" else "succeeded"
             _set_task(task_id, state, result, finished_at=now(), pid=None)
             _append_event(task_id, f"workflow.{state}", result)
-            latest_task = _task_row(task_id)
-            await _callback_local_platform_workflow_finished(task_id, latest_task["request"] if latest_task else request, result)
+            await _callback_local_platform_workflow_finished(task_id, completed_request, result)
         except asyncio.TimeoutError:
             process.terminate()
             await process.wait()
@@ -2530,6 +2687,8 @@ async def _run_workflow(task_id: str, request: dict[str, Any]) -> None:
                 )
         finally:
             RUNNING_PROCESSES.pop(task_id, None)
+            if bridge_token:
+                MODEL_BRIDGE_SESSIONS.pop(bridge_token, None)
 
 
 @asynccontextmanager
@@ -2555,17 +2714,57 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
 app = FastAPI(title="Agent Communication Service", version="0.2.0", lifespan=lifespan)
 
 
+def _bridge_error(status: int, message: str, retry_after: str | None = None):
+    kind = {400: "invalid_request_error", 401: "authentication_error", 403: "permission_error",
+            404: "not_found_error", 429: "rate_limit_error", 529: "overloaded_error"}.get(status, "api_error")
+    headers = {"Retry-After": retry_after} if retry_after else {}
+    return JSONResponse({"type": "error", "error": {"type": kind, "message": message}}, status, headers=headers)
+
+
+@app.post("/model-bridge/v1/messages", include_in_schema=False)
+@app.post("/model-bridge/v1/messages/count_tokens", include_in_schema=False)
+async def model_bridge(request: Request):
+    token = request.headers.get("authorization", "").removeprefix("Bearer ") or request.headers.get("x-api-key", "")
+    profile = MODEL_BRIDGE_SESSIONS.get(token)
+    if not request.client or request.client.host != "127.0.0.1" or not profile:
+        return _bridge_error(401, "Invalid fitting-model session")
+    try:
+        body = await request.json()
+        if request.url.path.endswith("/count_tokens"):
+            payload = chat_payload(body, profile, chat_endpoint(profile["base_url"]))
+            # The provider's tokenizer is unavailable here. Ignore base64
+            # length, which is unrelated to the model's image token count.
+            sample = re.sub(r"data:image/[^,]+,[A-Za-z0-9+/=]+", "[image]", json.dumps(payload, ensure_ascii=False))
+            return {"input_tokens": max(1, len(sample.encode()) // 4)}
+        result = await asyncio.to_thread(
+            create_message, body, profile, request.headers.get("x-litellm-spend-logs-metadata"),
+        )
+    except UpstreamError as exc:
+        status = exc.status if 400 <= exc.status <= 599 else 502
+        return _bridge_error(status, str(exc), exc.retry_after)
+    except (ValueError, KeyError, TypeError):
+        return _bridge_error(400, "Unsupported message or OpenAI-compatible model options")
+    except (OSError, URLError):
+        return _bridge_error(502, "OpenAI-compatible endpoint could not be reached")
+    if body.get("stream"):
+        def events():
+            for event in message_events(result):
+                yield f"event: {event['type']}\ndata: {json.dumps(event, ensure_ascii=False)}\n\n"
+        return StreamingResponse(events(), media_type="text/event-stream")
+    return result
+
+
 @app.middleware("http")
 async def log_all_requests(request: Request, call_next):
     started = datetime.now(timezone.utc)
-    raw_body = await request.body()
     request_payload = {
         "method": request.method,
         "path": request.url.path,
         "query": str(request.url.query),
         "client": request.client.host if request.client else None,
-        "body": _decode_body_for_log(raw_body),
     }
+    if not request.url.path.startswith("/model-bridge/"):
+        request_payload["body"] = _decode_body_for_log(await request.body())
     LOGGER.info("http.request %s", json.dumps(request_payload, ensure_ascii=False, default=str))
     try:
         response = await call_next(request)

@@ -11,6 +11,17 @@ from fastapi import HTTPException
 
 
 class AgentBackendTests(unittest.TestCase):
+    def test_failed_claude_request_surfaces_quota_and_reset(self) -> None:
+        message = (
+            "API Error: Request rejected (429) · "
+            "[1310][您已达到每周/每月使用上限，您的限额将在 2026-12-18 17:40:08 重置。][internal-id]"
+        )
+        error = main._claude_api_failure([message])
+        self.assertIn("HTTP 429 / 1310", error)
+        self.assertIn("2026-12-18 17:40:08", error)
+        self.assertNotIn("internal-id", error)
+        self.assertIsNone(main._claude_api_failure(["没有生成拟合结果"]))
+
     def setUp(self) -> None:
         self.request = {
             "data_type": "single_band",
@@ -35,6 +46,35 @@ class AgentBackendTests(unittest.TestCase):
             self.assertTrue(any(value.startswith("skills.config=") for value in command))
             self.assertIn("best-round-verifier.md", command[-1])
             self.assertEqual(main._agent_cwd(self.request), str(main.SETTINGS.mcp_root))
+
+    def test_personal_fit_profile_skips_machine_user_claude_settings(self) -> None:
+        for profiles, sources in (
+            ({}, "user,project,local"),
+            ({"fit_agent": {"model_name": "personal-model"}}, "project,local"),
+        ):
+            with self.subTest(sources=sources), patch.object(main, "_request_model_settings", return_value=profiles):
+                command = main._claude_command("task-1", self.request)
+                self.assertEqual(command[command.index("--setting-sources") + 1], sources)
+
+    def test_text_only_glm_uses_mcp_for_image_analysis(self) -> None:
+        request = {
+            **self.request,
+            "fit_type": "AI",
+            "data_type": "multi_band",
+            "fitting_mode": "Image Fitting",
+            "lyric_file": "/tmp/example/input/example.lyric",
+        }
+        with patch.object(main, "_request_model_settings", return_value={"fit_agent": {"model_name": "glm-5.3"}}):
+            command = main._claude_command("task-1", request)
+        rules = command[command.index("--disallowedTools") + 1]
+        self.assertEqual(command[command.index("--disallowedTools") + 2 : -1], ["--"])
+        self.assertIn("Read(//**/*.[pP][nN][gG])", rules)
+        self.assertIn("survey_round as opening_image", command[-1])
+        self.assertIn("MCP residual survey", command[-1])
+
+        with patch.object(main, "_request_model_settings", return_value={"fit_agent": {"model_name": "glm-5.3-flash"}}):
+            command = main._claude_command("task-1", request)
+        self.assertNotIn("--disallowedTools", command)
 
     def test_backend_biz_info_alias_is_preserved(self) -> None:
         biz_info = {
