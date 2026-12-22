@@ -1227,12 +1227,25 @@ def _validate_feedme_input_paths(feedme: Path) -> dict[str, str]:
     return found
 
 
+# New tasks start from raw images. Legacy direct SED inputs keep their own modes.
+GALFITS_PHASES = {
+    "Image Fitting": (),
+    "Image then SED": ("SED",),
+    "All Stages": ("SED", "Image-SED"),
+}
+
+
 def _stage_local_fit_request(body: LocalFitRequestIn) -> dict[str, Any]:
     data_type = _normalize_data_type(body)
     fit_type = _normalize_fit_type(body)
     effective_max_rounds = 1 if fit_type == "human" else body.fit_max_round
     metadata = body.current_metadata
     fitting_mode = body.fitting_mode or str(metadata.get("fitting_mode") or "Image Fitting")
+    if data_type == "multi_band" and fit_type == "ai":
+        if fitting_mode not in GALFITS_PHASES:
+            raise HTTPException(status_code=422, detail="Unsupported multi-band AI fitting mode")
+        if effective_max_rounds and effective_max_rounds <= len(GALFITS_PHASES[fitting_mode]):
+            raise HTTPException(status_code=422, detail="Insufficient rounds for selected GalfitS stages")
     input_dir_value = str(metadata.get("input_dir", ""))
     output_dir_value = str(metadata.get("output_dir", ""))
     backend = _select_file_backend(input_dir_value)
@@ -1307,7 +1320,7 @@ def _stage_local_fit_request(body: LocalFitRequestIn) -> dict[str, Any]:
         original_lyric = _find_lyric(staged_input_files, stage_work_dir)
         stage_lyric = stage_work_dir / original_lyric.name
         rewrite_info = _rewrite_staged_lyric_paths(stage_lyric, raw_dir, local_data_dir, backend=backend)
-        if fit_type == "ai" and fitting_mode == "Image Fitting":
+        if fit_type == "ai" and fitting_mode in GALFITS_PHASES:
             from direct_fit_runner import _validate_image_fit_config
 
             try:
@@ -1441,8 +1454,6 @@ def _round_artifact_upload_name(data_type: str, name: str) -> str | None:
     elif normalized_type == "multi_band":
         if normalized_name == "all_bands_comparison.png":
             return "all_bands_comparisonimage_fit.png"
-        if normalized_name.endswith("image_fit.png"):
-            return None
     return name
 
 
@@ -1579,6 +1590,9 @@ async def _callback_local_platform(task_id: str, request: dict[str, Any], fit_ev
     copied = _copy_round_artifacts_to_platform(task_id, request, fit_event, round_index)
     fit_max_round = int(local["fit_max_round"])
     has_next_round = fit_max_round == 0 or round_index < fit_max_round
+    phases = GALFITS_PHASES.get(request.get("fitting_mode"), ())
+    if phases and fit_event.get("fit_statistics", {}).get("galfits_stage") == phases[-1]:
+        has_next_round = False
     payload = {
         "task_id": task_id,
         "event": "fit_round_finished",
@@ -1782,6 +1796,12 @@ async def _callback_local_platform_workflow_finished(task_id: str, request: dict
         return
     final_copy = _copy_final_agent_artifacts_to_platform(task_id, request)
     best_round = _best_round_selection(task_id, request)
+    if result.get("completed_stages"):
+        best_round = {
+            "selected_node_id": local.get("last_completed_node_id"),
+            "selected_round_index": local.get("last_completed_round_index"),
+            "selected_archive_label": result["final_archive"],
+        }
     payload = {
         "task_id": task_id,
         "event": "workflow_finished",
@@ -1843,6 +1863,18 @@ def _build_ai_prompt(task_id: str, request: dict[str, Any]) -> str:
     )
     if request.get("data_type") == "multi_band":
         fitting_mode = request.get("fitting_mode") or "Image Fitting"
+        phases = GALFITS_PHASES.get(fitting_mode, ())
+        next_steps = "Stop after the image report. Never start SED or joint fitting in an Image Fitting task."
+        if phases:
+            if request.get("max_rounds"):
+                round_policy += f" total, at most {int(request['max_rounds']) - len(phases)} image attempts"
+            next_steps = """After writing the image report, keep best_turn pointing to the best IMAGE archive.
+Mandatory: call run_galfits_sed_fitting with that archive's .lyric and image_fitting_workplace equal to that archive directory, extra_args=["--fit_method","ES"]. No spatial constraints for SED. Check status and new_lyric_file. Do not count SED as a beam candidate."""
+            if len(phases) == 2:
+                next_steps += """
+Mandatory: check the SED parameters, then call run_galfits_image_sed_fitting using exactly the returned new_lyric_file and extra_args=["--fit_method","ES"]. Compare the joint and best image results. Report any differences."""
+            else:
+                next_steps += " Stop after successful SED fitting. Do not run joint fitting."
         initial_summary = Path(request["galaxy_dir"]) / "initial_parameters.gssummary"
         prior_result = (
             f"Selected prior-result summary for reference: {initial_summary}. "
@@ -1868,10 +1900,11 @@ Scientific/user instructions: {request['instructions'] or 'None.'}
 
 Requirements:
 1. Use only the galaxy-morphology MCP tools for GalfitS execution. Never run GalfitS through a shell.
-2. For Image Fitting, follow the image-only beam workflow. Inspect the rendered original images, initialize the beam with the supplied .lyric, then call the opening survey with the clearest or user-prioritized band before fitting. Use the .lyric as a reference for the first candidate. Pass the scientific/user instructions as survey directives for opening and subsequent rounds.
-3. Run each candidate with run_galfits_image_fitting and the generated absolute .lyric path. Use the listed extra_args and workflow-generated constraints. Never start SED or joint fitting in an Image Fitting task.
-4. After each successful fit, survey the residuals and compare the per-band statistics, even if the fit budget is exhausted. Respect the platform maximum as a hard cap including any repair or arbitration fits. For a fixed budget set beam_init n_max accordingly. Write the workflow's analysis_report_*.md with the chosen best_turn and explain the residual evidence, physical checks, and reason for stopping.
-5. If a decision requires unavailable information or human intervention, stop and explain that clearly in the final response.
+2. Start with the Image beam workflow. Inspect the rendered original images, initialize the beam with the supplied .lyric, then call the opening survey with the clearest or user-prioritized band before fitting. Use the .lyric as a reference for the first candidate. Pass the scientific/user instructions as survey directives for opening and subsequent rounds.
+3. Run each candidate with run_galfits_image_fitting and the generated absolute .lyric path. Use the listed extra_args and workflow-generated constraints.
+4. After each successful image fit, survey the residuals and compare the per-band statistics, even if the fit budget is exhausted. Respect the platform maximum as a hard cap including any repair or arbitration fits. For a fixed budget set beam_init n_max to the IMAGE budget only. Write the workflow's analysis_report_*.md with the chosen best_turn and explain the residual evidence, physical checks, and reason for stopping.
+5. {next_steps}
+If a decision requires unavailable information or human intervention, stop and explain that clearly in the final response.
 6. In the final response, state status, final lyric/config, best output directory, report path, and selected components.
 """
 
@@ -2151,9 +2184,38 @@ Codex compatibility instructions for this MCP project:
     return command
 
 
+def _check_galfits_stages(task_id, request, result):
+    phases = GALFITS_PHASES.get(request.get("fitting_mode"), ())
+    if not phases:
+        return
+    with _connect() as conn:
+        events = [json.loads(row["payload_json"]) for row in conn.execute(
+            "SELECT payload_json FROM galfit_task_events WHERE task_id=? AND type='fit_round_finished' ORDER BY sequence",
+            (task_id,),
+        )]
+    stages = [e["fit_statistics"].get("galfits_stage", "Image") for e in events]
+    images = len(stages) - len(phases)
+    local = request.get("local_platform") or {}
+    if (images < 1 or stages != ["Image"] * images + list(phases)
+            or not local.get("last_completed_node_id")
+            or local.get("last_completed_round_index") != len(events)):
+        result["business_state"] = "failed"
+        result["error"] = "多波段拟合未完成或结果未保存。要求 Image → " + " → ".join(phases) + "，已收到 " + " → ".join(stages)
+        return
+    result.update(completed_stages=["Image", *phases], final_archive=events[-1]["round_id"])
+
+
 def _multiband_image_mcp_env(request: dict[str, Any]) -> dict[str, str]:
-    if request.get("data_type") == "multi_band" and request.get("fitting_mode") == "Image Fitting":
-        return {"PLATFORM_GALFITS_IMAGE_ROUNDS": str(request.get("max_rounds") or 0)}
+    mode = request.get("fitting_mode", "Image Fitting")
+    if request.get("data_type") == "multi_band" and mode in GALFITS_PHASES:
+        limit = int(request.get("max_rounds") or 0)
+        phases = GALFITS_PHASES[mode]
+        if limit and limit <= len(phases):
+            raise ValueError("Insufficient rounds for selected GalfitS stages")
+        env = {"PLATFORM_GALFITS_IMAGE_ROUNDS": str(limit - len(phases) if limit else 0)}
+        if phases:
+            env["PLATFORM_GALFITS_LAST_STAGE"] = phases[-1]
+        return env
     return {}
 
 
@@ -2638,6 +2700,8 @@ async def _run_workflow(task_id: str, request: dict[str, Any]) -> None:
                 if not any(path.is_file() for path in reports) or not _best_round_selection(task_id, completed_request).get("selected_node_id"):
                     result["business_state"] = "failed"
                     result["error"] = "多波段 Agent 未提交与已保存轮次对应的分析报告。已完成的拟合结果仍可查看。"
+                else:
+                    _check_galfits_stages(task_id, completed_request, result)
             state = "failed" if result["business_state"] == "failed" else "succeeded"
             _set_task(task_id, state, result, finished_at=now(), pid=None)
             _append_event(task_id, f"workflow.{state}", result)

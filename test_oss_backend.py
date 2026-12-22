@@ -217,7 +217,7 @@ class OssBackendTest(unittest.TestCase):
             )
             self.assertEqual(result["copied_files"], targets)
 
-    def test_multi_band_keeps_only_renamed_all_bands_image_fit(self):
+    def test_multi_band_keeps_comparison_and_native_image_fit(self):
         with tempfile.TemporaryDirectory() as tmp:
             archive = Path(tmp)
             for name in ("all_bands_comparison.png", "obj_image_fit.png", "run.log"):
@@ -235,10 +235,11 @@ class OssBackendTest(unittest.TestCase):
                 )
 
             targets = [call.args[1] for call in store.call_args_list]
-            self.assertEqual(
+            self.assertCountEqual(
                 targets,
                 [
                     "/owner/project/galaxy/node-1/output/all_bands_comparisonimage_fit.png",
+                    "/owner/project/galaxy/node-1/output/obj_image_fit.png",
                     "/owner/project/galaxy/node-1/output/run.log",
                 ],
             )
