@@ -425,6 +425,7 @@ class AgentBackendTests(unittest.TestCase):
                         "fit_type": "AI",
                         "fit_max_round": 2,
                         "fit_instruction": "固定 bulge 的 Sérsic index 为 n=4。",
+                        "workflow_mode": "expert", "expert_components": "bulge(sersic)",
                         "data_type": data_type,
                         "bizInfo": {
                             "fit_task_id": "TASK-PLATFORM-V4",
@@ -462,6 +463,8 @@ class AgentBackendTests(unittest.TestCase):
                 (multi, "lyric_file", "node-multi"),
             ):
                 expected_root = stage_root / "owner" / "project" / "galaxy" / node_id
+                self.assertEqual(request["workflow_mode"], "expert")
+                self.assertEqual(request["expert_components"], "bulge(sersic)")
                 self.assertEqual(Path(request[config_key]).parent, expected_root)
                 self.assertEqual(request["galaxy_dir"], str(expected_root))
                 self.assertEqual(request["local_platform"]["stage_work_dir"], str(expected_root))

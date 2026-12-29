@@ -262,6 +262,8 @@ class LocalFitRequestIn(BaseModel):
     # Scientific requirements belong to the fitting contract itself. Keep
     # bizInfo opaque for deployment/accounting integrations.
     fit_instruction: str = Field(default="", max_length=8000)
+    workflow_mode: Literal["standard", "expert"] = "standard"
+    expert_components: str = Field(default="", max_length=8000)
     fitting_mode: str | None = None
     args: list[str] | str | None = None
     workplace: str | None = None
@@ -1240,6 +1242,10 @@ def _stage_local_fit_request(body: LocalFitRequestIn) -> dict[str, Any]:
     fit_type = _normalize_fit_type(body)
     effective_max_rounds = 1 if fit_type == "human" else body.fit_max_round
     metadata = body.current_metadata
+    workflow_mode = body.workflow_mode if fit_type == "ai" else "standard"
+    components = body.expert_components.strip() if workflow_mode == "expert" else ""
+    if workflow_mode == "expert" and not components:
+        raise HTTPException(422, "专家模式需要填写限定的成分组合")
     fitting_mode = body.fitting_mode or str(metadata.get("fitting_mode") or "Image Fitting")
     if data_type == "multi_band" and fit_type == "ai":
         if fitting_mode not in GALFITS_PHASES:
@@ -1365,6 +1371,8 @@ def _stage_local_fit_request(body: LocalFitRequestIn) -> dict[str, Any]:
         **{key: value for key, value in request_config.items() if key != "feedme_paths"},
         "data_type": data_type,
         "fit_type": fit_type,
+        "workflow_mode": workflow_mode,
+        "expert_components": components,
         "max_rounds": effective_max_rounds,
         "instructions": workflow_instruction,
         "bizInfo": body.biz_info,
@@ -1836,7 +1844,34 @@ def _callback_url(task_id: str) -> str:
 
 
 def _workflow_file_for_request(request: dict[str, Any]) -> Path:
-    return SETTINGS.workflow_galfits_file if request.get("data_type") == "multi_band" else SETTINGS.workflow_file
+    base = SETTINGS.workflow_galfits_file if request.get("data_type") == "multi_band" else SETTINGS.workflow_file
+    if request.get("workflow_mode") == "expert":
+        return base.with_name(base.stem + "_s1.md")
+    return base
+
+
+def _workflow_directive(request: dict[str, Any], workflow: Path) -> str:
+    if request.get("workflow_mode") != "expert":
+        return f"Strictly read and follow this workflow before taking action:\n{workflow}"
+    components = (request.get("expert_components") or "").strip()
+    if not components:
+        raise ValueError("专家模式缺少限定成分组合")
+    try:
+        template = workflow.read_text(encoding="utf-8-sig")
+    except OSError as exc:
+        raise ValueError(f"无法读取专家工作流 {workflow.name}") from exc
+    if "{expert_components}" not in template:
+        raise ValueError(f"专家工作流 {workflow.name} 缺少 expert_components 占位符")
+    config = request["lyric_file"] if request.get("data_type") == "multi_band" else request["feedme"]
+    values = {"argument": str(config), "expert_components": components}
+    rendered = re.sub(r"\{(argument|expert_components)\}", lambda m: values[m[1]], template)
+    return (
+        f"Strictly follow the rendered expert workflow {workflow.name} below. "
+        "The component list is a hard constraint for this target. Apply it at beam initialization "
+        "and in every survey. Do not add components outside that list. "
+        "Platform round limits and selected stages remain binding.\n"
+        f"{rendered}\nEnd of {workflow.name}."
+    )
 
 
 CLAUDE_MCP_READINESS_REQUIREMENT = """Before doing anything else, call WaitForMcpServers and wait until galaxy_morphology_mcp is connected.
@@ -1855,6 +1890,8 @@ Never fall back to Bash, direct Python imports, or direct GALFIT/GalfitS executi
 
 
 def _build_ai_prompt(task_id: str, request: dict[str, Any]) -> str:
+    workflow = _workflow_file_for_request(request)
+    directive = _workflow_directive(request, workflow)
     readiness_requirement = _mcp_readiness_requirement(_agent_backend(request))
     round_policy = (
         "Agent-controlled (no platform-imposed round limit; stop when the scientific result is sufficient)"
@@ -1885,8 +1922,7 @@ Mandatory: check the SED parameters, then call run_galfits_image_sed_fitting usi
 
 {readiness_requirement}
 
-Strictly read and follow this workflow before taking action:
-{SETTINGS.workflow_galfits_file}
+{directive}
 
 Task id: {task_id}
 Galaxy directory: {request['galaxy_dir']}
@@ -1912,8 +1948,7 @@ If a decision requires unavailable information or human intervention, stop and e
 
 {readiness_requirement}
 
-Strictly read and follow this workflow before taking action:
-{SETTINGS.workflow_file}
+{directive}
 
 Task id: {task_id}
 Galaxy directory: {request['galaxy_dir']}
@@ -1927,8 +1962,8 @@ Requirements:
 1. Use only the galaxy-morphology MCP tools for GALFIT execution. Never run the galfit executable through a shell.
 2. Use render_original and view_original_image before the iterative fitting stage when applicable.
 3. Every run_galfit call must use an absolute config_file and the listed options. Do not pass callback or communication parameters to MCP tools.
-4. Follow workflow_galfit.md for working_note.md updates, component analysis, physical checks, Fourier analysis, and the final report.
-5. Only model Disk, Bulge, EdgeDisk, Bar, and Nucleus/AGN as permitted by the workflow.
+4. Follow {workflow.name} for working_note.md updates, component analysis, physical checks, Fourier analysis, and the final report.
+5. Choose components according to the selected workflow and its constraints.
 6. If a decision requires unavailable information or human intervention, stop and explain that clearly in the final response.
 7. In the final response, state status, final feedme, best archive, report path, and selected components.
 """
@@ -2571,7 +2606,7 @@ async def _run_workflow(task_id: str, request: dict[str, Any]) -> None:
         if request.get("fit_type") == "human":
             workflow_file = SETTINGS.mcp_root / "src/mcp_server.py"
         if not workflow_file.is_file() or not SETTINGS.mcp_root.is_dir():
-            message = "Fixed galaxy morphology MCP configuration is invalid"
+            message = f"拟合工作流文件不存在或 MCP 目录不可用：{workflow_file.name}"
             await fail_before_start(message)
             return
         try:
@@ -2590,6 +2625,8 @@ async def _run_workflow(task_id: str, request: dict[str, Any]) -> None:
             "workflow.starting",
             {
                 "executor": executor,
+                "workflow_mode": request.get("workflow_mode", "standard") if executor != "direct" else None,
+                "workflow_file": workflow_file.name if executor != "direct" else None,
                 "agent_backend": executor if executor != "direct" else None,
                 "command": command[:-1] if executor != "direct" else command,
                 "cwd": workflow_cwd,

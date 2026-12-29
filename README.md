@@ -2,6 +2,12 @@
 
 `communication_service` 是平台侧与 GALFIT 智能拟合工作流之间的中转服务。它接收平台或测试客户端提交的拟合请求，创建持久化任务，启动独立的 Codex CLI 或 Claude Code 子进程，并通过 stdio 方式挂载 `galaxy_morphology_mcp`，由所选 Agent 按工作流调用 GALFIT 工具完成多轮拟合。
 
+## 平台 AI 任务的工作流选择
+
+`POST /api/local-fit-requests` 在请求顶层接收 `workflow_mode`（默认 `standard`，可选 `expert`）和 `expert_components`（专家模式必填，最多 8000 字符）。示例成分组合为 `bulge(sersic,psf), disk(sersic)`。独立字段 `fitting_mode` 继续控制多波段阶段。
+
+服务根据规范化的 `data_type` 选择单波段 `workflow_galfit` 或多波段 `workflow_galfits`。普通模式要求 Agent 读取对应的 .md，专家模式读取同目录的 _s1.md，将 `{argument}` 替换为已准备的 .feedme 或 .lyric 路径，并将 `{expert_components}` 替换为任务限定组合后传入 Claude 或 Codex。服务仅在 `GALAXY_MCP_ROOT/src/prompts/` 下选择预定文件。缺少专家模板时任务报错，不会自动改用普通模式。实际文件名记录在 `workflow.starting` 事件的 `workflow_file` 中。手动直接拟合不使用上述模板。
+
 ## 核心能力
 
 - 接收平台模拟器或业务平台提交的本地 GALFIT 拟合请求。

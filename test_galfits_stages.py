@@ -38,3 +38,26 @@ def test_require_selected_phases(stages, success):
     assert (result["business_state"] == "completed") == success
     if success:
         assert result["final_archive"] == str(len(stages)-1)
+
+
+@pytest.mark.parametrize("band,stem", [("single_band","workflow_galfit"), ("multi_band","workflow_galfits")])
+@pytest.mark.parametrize("mode", ["standard", "expert"])
+def test_mode_prompt_matrix(monkeypatch, tmp_path, band, stem, mode):
+    monkeypatch.setattr(main.SETTINGS, "workflow_file", tmp_path / "workflow_galfit.md")
+    monkeypatch.setattr(main.SETTINGS, "workflow_galfits_file", tmp_path / "workflow_galfits.md")
+    request = dict(data_type=band, workflow_mode=mode, fit_type="ai", expert_components="disk(sersic)",
+                   fitting_mode="All Stages", max_rounds=8, galaxy_dir="/tmp/test", instructions="inspect center",
+                   options=[], feedme="input.feedme", lyric_file="input.lyric")
+    filename = stem + ("_s1" if mode == "expert" else "") + ".md"
+    assert main._workflow_file_for_request(request) == tmp_path / filename
+    if mode == "expert":
+        with pytest.raises(ValueError, match="专家工作流"):
+            main._build_ai_prompt("test", request)
+        (tmp_path / filename).write_text("input={argument} constraint={expert_components}")
+    prompt = main._build_ai_prompt("test", request)
+    assert filename in prompt and "inspect center" in prompt
+    assert ("disk(sersic)" in prompt) == (mode == "expert")
+    if mode == "expert":
+        assert "input=" + (request["feedme"] if band == "single_band" else request["lyric_file"]) in prompt
+        assert "{expert_components}" not in prompt
+    assert ("run_galfits_image_sed_fitting" in prompt) == (band == "multi_band")
